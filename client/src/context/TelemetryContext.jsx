@@ -1,0 +1,253 @@
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import { io } from 'socket.io-client';
+
+const TelemetryContext = createContext(null);
+
+export const TelemetryProvider = ({ children }) => {
+  const [mqttStatus, setMqttStatus] = useState('connecting');
+  const [brokerInfo, setBrokerInfo] = useState({
+    host: 'mqtt.loggerindonesia.com',
+    port: 1883,
+    topic: '#'
+  });
+  const [devices, setDevices] = useState([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('G1');
+  const [rawMessages, setRawMessages] = useState([]);
+  const [alerts, setAlerts] = useState([]);
+  const [stats, setStats] = useState({
+    totalMessagesReceived: 0,
+    connectedClients: 1,
+    uptimeSeconds: 0
+  });
+  const [soundEnabled, setSoundEnabled] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+
+  // Store histories and spectrums per device: { [deviceId]: Array<TelemetryPoint> }
+  const [deviceHistories, setDeviceHistories] = useState({});
+  const [spectrumsByDevice, setSpectrumsByDevice] = useState({});
+
+  const socketRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const selectedDeviceIdRef = useRef(selectedDeviceId);
+  const soundEnabledRef = useRef(soundEnabled);
+  const isPausedRef = useRef(isPaused);
+
+  useEffect(() => {
+    selectedDeviceIdRef.current = selectedDeviceId;
+  }, [selectedDeviceId]);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    isPausedRef.current = isPaused;
+  }, [isPaused]);
+
+  const playAlertSound = (type = 'warning') => {
+    if (!soundEnabledRef.current) return;
+    try {
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        ctx.resume();
+      }
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type === 'critical' ? 'sawtooth' : 'sine';
+      osc.frequency.setValueAtTime(type === 'critical' ? 880 : 587.33, ctx.currentTime);
+      gain.gain.setValueAtTime(0.1, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.3);
+    } catch (e) {
+      console.warn('Audio playback error:', e);
+    }
+  };
+
+  // Connect WebSocket ONCE on mount
+  useEffect(() => {
+    const socket = io({
+      reconnectionAttempts: 15,
+      reconnectionDelay: 1000,
+    });
+    socketRef.current = socket;
+
+    socket.on('connect', () => {
+      console.log('[WS] Connected to backend server');
+    });
+
+    socket.on('init:state', (data) => {
+      if (data.devices && data.devices.length > 0) {
+        setDevices(data.devices);
+      }
+      if (data.stats) {
+        setStats(data.stats);
+        if (data.stats.mqttStatus) setMqttStatus(data.stats.mqttStatus);
+      }
+      if (data.alerts) setAlerts(data.alerts);
+      if (data.rawMessages) setRawMessages(data.rawMessages);
+    });
+
+    socket.on('mqtt:status', (data) => {
+      setMqttStatus(data.status);
+      if (data.host) {
+        setBrokerInfo({
+          host: data.host,
+          port: data.port,
+          topic: data.topic
+        });
+      }
+    });
+
+    // Handle telemetry update for any device
+    socket.on('telemetry:update', (data) => {
+      const devId = data.deviceId;
+
+      setDevices((prev) => {
+        const idx = prev.findIndex((d) => d.id === devId);
+        if (idx !== -1) {
+          const copy = [...prev];
+          copy[idx] = data.device;
+          return copy;
+        } else {
+          return [...prev, data.device];
+        }
+      });
+
+      // Update per-device history ring buffer
+      const point = {
+        timestamp: data.timestamp,
+        ...data.packet.metrics,
+        code: data.packet.code,
+        error: data.packet.error
+      };
+
+      setDeviceHistories((prev) => {
+        const currentHist = prev[devId] || [];
+        const next = [...currentHist, point];
+        return {
+          ...prev,
+          [devId]: next.slice(-1000)
+        };
+      });
+    });
+
+    // Handle live seismic spectrum array per device
+    socket.on('seismic:spectrum', (data) => {
+      const devId = data.deviceId;
+      setSpectrumsByDevice((prev) => ({
+        ...prev,
+        [devId]: data
+      }));
+    });
+
+    socket.on('mqtt:raw', (item) => {
+      if (!isPausedRef.current) {
+        setRawMessages((prev) => [item, ...prev.slice(0, 199)]);
+      }
+      setStats((prev) => ({
+        ...prev,
+        totalMessagesReceived: prev.totalMessagesReceived + 1
+      }));
+    });
+
+    socket.on('alert:new', (alert) => {
+      setAlerts((prev) => [alert, ...prev.slice(0, 49)]);
+      playAlertSound(alert.level);
+    });
+
+    return () => {
+      socket.disconnect();
+    };
+  }, []);
+
+  // Fetch initial history from server when selected device changes if not yet populated
+  useEffect(() => {
+    if (!selectedDeviceId) return;
+
+    fetch(`/api/history/${selectedDeviceId}?limit=600`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.history && data.history.length > 0) {
+          setDeviceHistories((prev) => ({
+            ...prev,
+            [selectedDeviceId]: data.history
+          }));
+        }
+      })
+      .catch((err) => console.error('Failed to fetch history:', err));
+  }, [selectedDeviceId]);
+
+  // Derived state for the currently active device
+  const selectedDevice = devices.find((d) => d.id === selectedDeviceId) || null;
+  const deviceHistory = deviceHistories[selectedDeviceId] || [];
+  const latestSpectrum = spectrumsByDevice[selectedDeviceId] || {
+    deviceId: selectedDeviceId,
+    spectrum: [],
+    pga: selectedDeviceId === 'G1' ? 0.18 : 0.15,
+    rms: selectedDeviceId === 'G1' ? 1.45 : 1.38,
+    baseline: selectedDeviceId === 'G1' ? 514.2 : 511.8,
+    timestamp: new Date().toISOString()
+  };
+
+  const subscribeTopic = async (topic) => {
+    try {
+      const res = await fetch('/api/config/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic })
+      });
+      return await res.json();
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const reconnectMqtt = async () => {
+    try {
+      await fetch('/api/config/reconnect', { method: 'POST' });
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const clearAlerts = () => setAlerts([]);
+  const clearRawMessages = () => setRawMessages([]);
+
+  return (
+    <TelemetryContext.Provider
+      value={{
+        mqttStatus,
+        brokerInfo,
+        devices,
+        selectedDeviceId,
+        setSelectedDeviceId,
+        selectedDevice,
+        deviceHistory,
+        deviceHistories,
+        latestSpectrum,
+        spectrumsByDevice,
+        rawMessages,
+        alerts,
+        stats,
+        soundEnabled,
+        setSoundEnabled,
+        isPaused,
+        setIsPaused,
+        clearAlerts,
+        clearRawMessages,
+        subscribeTopic,
+        reconnectMqtt
+      }}
+    >
+      {children}
+    </TelemetryContext.Provider>
+  );
+};
+
+export const useTelemetry = () => useContext(TelemetryContext);
