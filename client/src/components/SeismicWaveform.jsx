@@ -3,15 +3,15 @@ import { useTelemetry } from '../context/TelemetryContext';
 import { Activity, Play, Pause, Zap, ShieldAlert, Sparkles, Radio, BarChart3, Maximize2, Gauge, Info, Clock } from 'lucide-react';
 
 export const SeismicWaveform = () => {
-  const { selectedDeviceId, spectrumsByDevice } = useTelemetry();
+  const { selectedDeviceId, spectrumsByDevice, seismoWindow: timeWindow, setSeismoWindow: setTimeWindow, seismoGain: gain, setSeismoGain: setGain, seismoUnit: unitMode, setSeismoUnit: setUnitMode } = useTelemetry();
   const canvasWaveRef = useRef(null);
   const canvasFftRef = useRef(null);
 
-  const [isRunning, setIsRunning] = useState(true);
-  const [gain, setGain] = useState('auto'); // 'auto' or numeric 1, 2, 5, 10
-  const [unitMode, setUnitMode] = useState('gal'); // 'gal', 'mg', 'adc'
-  const [timeWindow, setTimeWindow] = useState('1m'); // '8s', '30s', '1m', '5m'
+  const [isRunning, setIsRunning] = useState(() => {
+    try { return localStorage.getItem('seismoRunning') !== 'false'; } catch { return true; }
+  });
   const [triggerEvent, setTriggerEvent] = useState(false);
+  useEffect(() => { try { localStorage.setItem('seismoRunning', String(isRunning)); } catch {} }, [isRunning]);
 
   // Maximum buffer capacity: 15,000 samples (5 minutes @ 50 S/s)
   const MAX_BUFFER = 15000;
@@ -72,18 +72,27 @@ export const SeismicWaveform = () => {
   const latestSpectrum = spectrumsByDevice?.[selectedDeviceId] || {};
 
   const handleSimulateQuake = () => {
+    // Inject synthetic tremor burst for calibration (clearly flagged, does not mask no-data)
+    const buf = waveBuffers.current[selectedDeviceId] || getOrCreateBuffer(selectedDeviceId);
+    for (let i = MAX_BUFFER - 200; i < MAX_BUFFER; i++) {
+      buf[i] = (Math.random() - 0.5) * 12 + Math.sin((i / 20) * Math.PI) * 6;
+    }
     eventDecay.current = 1.0;
     setTriggerEvent(true);
     setTimeout(() => setTriggerEvent(false), 4000);
   };
 
-  const rawPga = latestSpectrum.pga || 0.18;
-  const pgaGal = Number((rawPga).toFixed(3));
-  const pgaMg = Number((rawPga * 1.0197).toFixed(3));
-  const rms = latestSpectrum.rms || 1.45;
-  const baseline = latestSpectrum.baseline || 512;
+  const hasPga = typeof latestSpectrum.pga === 'number';
+  const hasRms = typeof latestSpectrum.rms === 'number';
+  const hasBaseline = typeof latestSpectrum.baseline === 'number';
+  const rawPga = hasPga ? latestSpectrum.pga : null;
+  const pgaGal = rawPga !== null ? Number(rawPga.toFixed(3)) : null;
+  const pgaMg = pgaGal !== null ? Number((pgaGal * 1.0197).toFixed(3)) : null;
+  const rms = hasRms ? latestSpectrum.rms : null;
+  const baseline = hasBaseline ? latestSpectrum.baseline : null;
 
   const getMMI = (peakGal) => {
+    if (peakGal === null || peakGal === undefined) return { scale: '— (No data)', color: 'text-slate-500', bg: 'bg-slate-800', desc: 'Waiting for packets' };
     if (peakGal < 1.0) return { scale: 'I (Not Felt)', color: 'text-slate-400', bg: 'bg-slate-800', desc: 'Imperceptible' };
     if (peakGal < 2.5) return { scale: 'II - III (Weak / Slight)', color: 'text-cyan-400', bg: 'bg-cyan-950', desc: 'Felt indoors by few' };
     if (peakGal < 10) return { scale: 'IV (Light / Windows Rattle)', color: 'text-emerald-400', bg: 'bg-emerald-950', desc: 'Dishes/windows rattle' };
@@ -97,16 +106,28 @@ export const SeismicWaveform = () => {
   // Stable refs so the animation loop always reads CURRENT state without stale closures
   const selectedDeviceIdRef = useRef(selectedDeviceId);
   const spectrumsByDeviceRef = useRef(spectrumsByDevice);
-  useEffect(() => {
-    selectedDeviceIdRef.current = selectedDeviceId;
-  }, [selectedDeviceId]);
-  useEffect(() => {
-    spectrumsByDeviceRef.current = spectrumsByDevice;
-  }, [spectrumsByDevice]);
+  const gainRef = useRef(gain);
+  const unitModeRef = useRef(unitMode);
+  const timeWindowRef = useRef(timeWindow);
+  const baselineRef = useRef(baseline);
+  useEffect(() => { selectedDeviceIdRef.current = selectedDeviceId; }, [selectedDeviceId]);
+  useEffect(() => { spectrumsByDeviceRef.current = spectrumsByDevice; }, [spectrumsByDevice]);
+  useEffect(() => { gainRef.current = gain; }, [gain]);
+  useEffect(() => { unitModeRef.current = unitMode; }, [unitMode]);
+  useEffect(() => { timeWindowRef.current = timeWindow; }, [timeWindow]);
+  useEffect(() => { baselineRef.current = baseline; }, [baseline]);
+
+  const getWindowCount = () => {
+    const tw = timeWindowRef.current;
+    if (tw === '8s') return 400;
+    if (tw === '30s') return 1500;
+    if (tw === '1m') return 3000;
+    if (tw === '5m') return 15000;
+    return 3000;
+  };
 
   useEffect(() => {
     let animId;
-    let tick = 0;
 
     const render = () => {
       // Always resolve buffer from the current device at frame time — no stale closure
@@ -122,9 +143,7 @@ export const SeismicWaveform = () => {
       const activeSpectrum = spectrumsByDeviceRef.current?.[devId];
       drawSpectrumBars(canvasFftRef.current, activeSpectrum?.spectrum || []);
 
-      if (isRunning) {
-        animId = requestAnimationFrame(render);
-      }
+      animId = requestAnimationFrame(render);
     };
 
 
@@ -145,7 +164,7 @@ export const SeismicWaveform = () => {
       ctx.fillRect(0, 0, w, h);
 
       // Slice the active window from the end of the full buffer
-      const windowCount = getWindowSampleCount();
+      const windowCount = getWindowCount();
       const startIndex = MAX_BUFFER - windowCount;
 
       // Peak amplitude in visible window
@@ -157,12 +176,13 @@ export const SeismicWaveform = () => {
 
       let scaleY = 1.0;
       let displayMaxAdc = 6.0;
+      const curGain = gainRef.current;
 
-      if (gain === 'auto') {
+      if (curGain === 'auto') {
         displayMaxAdc = Math.max(3.0, Math.ceil(peakAmp * 1.25));
         scaleY = (plotH / 2) / displayMaxAdc;
       } else {
-        const g = typeof gain === 'number' ? gain : 2;
+        const g = typeof curGain === 'number' ? curGain : 2;
         displayMaxAdc = Math.max(2.0, (plotH / 2) / (g * 3.5));
         scaleY = g * 3.5;
       }
@@ -198,7 +218,7 @@ export const SeismicWaveform = () => {
 
         ctx.fillStyle = lvl.zero ? '#f59e0b' : '#cbd5e1';
         ctx.textAlign = 'left';
-        const rightText = unitMode === 'mg' ? lvl.mg : lvl.gal;
+        const rightText = unitModeRef.current === 'mg' ? lvl.mg : lvl.gal;
         ctx.fillText(rightText, w - rightPad + 8, lvl.y + 3);
       });
       ctx.setLineDash([]);
@@ -219,12 +239,13 @@ export const SeismicWaveform = () => {
       ctx.textAlign = 'center';
       ctx.fillStyle = '#f59e0b';
       ctx.font = '10px sans-serif';
-      ctx.fillText(unitMode === 'mg' ? 'ACCEL (milli-g)' : 'ACCEL (gal = cm/s²)', 0, 0);
+      ctx.fillText(unitModeRef.current === 'mg' ? 'ACCEL (milli-g)' : 'ACCEL (gal = cm/s²)', 0, 0);
       ctx.restore();
 
       // Dynamic Time Ticks based on active time window
       const getTimeTicks = () => {
-        if (timeWindow === '5m') {
+        const tw = timeWindowRef.current;
+        if (tw === '5m') {
           return [
             { label: '-5m (15k pts)', pos: 0 },
             { label: '-3.75m', pos: 0.25 },
@@ -233,7 +254,7 @@ export const SeismicWaveform = () => {
             { label: '0.0s (Live 50 Hz)', pos: 1.0 }
           ];
         }
-        if (timeWindow === '1m') {
+        if (tw === '1m') {
           return [
             { label: '-60s (3k pts)', pos: 0 },
             { label: '-45s', pos: 0.25 },
@@ -242,7 +263,7 @@ export const SeismicWaveform = () => {
             { label: '0.0s (Live 50 Hz)', pos: 1.0 }
           ];
         }
-        if (timeWindow === '30s') {
+        if (tw === '30s') {
           return [
             { label: '-30s (1.5k pts)', pos: 0 },
             { label: '-22.5s', pos: 0.25 },
@@ -278,8 +299,16 @@ export const SeismicWaveform = () => {
       ctx.fillStyle = '#cbd5e1';
       ctx.font = '11px sans-serif';
       ctx.textAlign = 'left';
+      const twLabel = (() => {
+        const tw = timeWindowRef.current;
+        if (tw === '1m') return '1 Minute (3,000 pts)';
+        if (tw === '5m') return '5 Minutes (15,000 pts)';
+        return tw.toUpperCase();
+      })();
+      const baseLabel = baselineRef.current !== null ? `${baselineRef.current.toFixed(1)} ADC` : '— (no data)';
+      const devLabel = selectedDeviceIdRef.current || 'G1';
       ctx.fillText(
-        `Station: ${selectedDeviceId || 'G1'} • Continuous Seismogram • Window: ${timeWindow === '1m' ? '1 Minute (3,000 pts)' : timeWindow === '5m' ? '5 Minutes (15,000 pts)' : `${timeWindow.toUpperCase()}`} • Baseline: ${baseline.toFixed(1)} ADC`,
+        `Station: ${devLabel} • Continuous Seismogram • Window: ${twLabel} • Baseline: ${baseLabel}`,
         leftPad,
         16
       );
@@ -417,14 +446,22 @@ export const SeismicWaveform = () => {
       }
     };
 
+    // Respect pause: render once then stop; resume continues loop
     if (isRunning) {
-      animId = requestAnimationFrame(render);
+      render();
+    } else {
+      // When paused, draw one final frame
+      const devId = selectedDeviceIdRef.current;
+      const buf = waveBuffers.current[devId] || new Float32Array(MAX_BUFFER);
+      drawSeismogram(canvasWaveRef.current, buf);
+      const activeSpectrum = spectrumsByDeviceRef.current?.[devId];
+      drawSpectrumBars(canvasFftRef.current, activeSpectrum?.spectrum || []);
     }
 
     return () => {
       if (animId) cancelAnimationFrame(animId);
     };
-  }, [isRunning, gain, unitMode, timeWindow, latestSpectrum, baseline]);
+  }, [isRunning]);
 
   return (
     <div className="glass-panel rounded-2xl p-4 sm:p-6 mb-6 shadow-xl border border-slate-800">
@@ -534,7 +571,7 @@ export const SeismicWaveform = () => {
           <div>
             <span className="text-[11px] text-slate-400 block font-mono">Real-Time PGA (Acceleration)</span>
             <span className="text-xl font-extrabold font-mono text-cyan-400">
-              {pgaGal} <span className="text-xs text-slate-400 font-normal">gal ({pgaMg} mg)</span>
+              {pgaGal !== null ? `${pgaGal}` : '—'} <span className="text-xs text-slate-400 font-normal">gal {pgaMg !== null ? `(${pgaMg} mg)` : ''}</span>
             </span>
           </div>
           <Zap className="w-5 h-5 text-cyan-400/60" />
@@ -554,10 +591,10 @@ export const SeismicWaveform = () => {
           <div>
             <span className="text-[11px] text-slate-400 block font-mono">RMS Vibration & Center Baseline</span>
             <span className="text-sm font-bold text-slate-200 font-mono">
-              {rms.toFixed(2)} RMS • {baseline.toFixed(1)} ADC
+              {rms !== null ? `${rms.toFixed(2)} RMS` : '— RMS'} • {baseline !== null ? `${baseline.toFixed(1)} ADC` : '— ADC'}
             </span>
           </div>
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span className={`w-2.5 h-2.5 rounded-full ${rms !== null ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`}></span>
         </div>
       </div>
 

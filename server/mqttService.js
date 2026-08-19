@@ -1,12 +1,15 @@
 const mqtt = require('mqtt');
 const config = require('./config');
 const store = require('./deviceStore');
+let influxService = null;
+try { influxService = require('./influxService'); } catch { influxService = null; }
 
 class MqttService {
   constructor() {
     this.client = null;
     this.io = null;
     this.subscribedTopics = new Set();
+    this._lastAlertAt = new Map(); // key: deviceId:metric -> timestamp
   }
 
   init(io) {
@@ -15,17 +18,28 @@ class MqttService {
   }
 
   connect() {
+    if (!config.mqtt.host) {
+      console.warn('[MQTT] MQTT_HOST not configured – skip connect. Set server/.env (see .env.example)');
+      store.setMqttStatus('disconnected');
+      this.broadcastStatus('disconnected', 'MQTT_HOST not configured');
+      return;
+    }
+    // Close previous client if exists to avoid leak on manual reconnect
+    if (this.client) {
+      try { this.client.removeAllListeners(); this.client.end(true); } catch (_) {}
+      this.client = null;
+    }
     const brokerUrl = `${config.mqtt.protocol}://${config.mqtt.host}:${config.mqtt.port}`;
     const options = {
-      username: config.mqtt.username,
-      password: config.mqtt.password,
+      username: config.mqtt.username || undefined,
+      password: config.mqtt.password || undefined,
       reconnectPeriod: config.mqtt.reconnectPeriod,
       connectTimeout: config.mqtt.connectTimeout,
       clientId: `seismic_dash_${Math.random().toString(16).substring(2, 8)}`,
       clean: true
     };
 
-    console.log(`[MQTT] Connecting to ${brokerUrl} as ${options.username}...`);
+    console.log(`[MQTT] Connecting to ${brokerUrl} as ${options.username || '(anonymous)'}...`);
     store.setMqttStatus('connecting');
     this.broadcastStatus('connecting');
 
@@ -76,7 +90,15 @@ class MqttService {
   }
 
   subscribe(topicPattern) {
-    if (!this.client || !this.client.connected) return;
+    if (!this.client || !this.client.connected) {
+      console.warn(`[MQTT] Cannot subscribe – not connected: ${topicPattern}`);
+      return false;
+    }
+    // Basic guard: limit tracked topics to avoid unbounded memory
+    if (this.subscribedTopics.size >= 50 && !this.subscribedTopics.has(topicPattern)) {
+      console.warn('[MQTT] Too many subscribed topics, rejecting:', topicPattern);
+      return false;
+    }
     this.client.subscribe(topicPattern, (err) => {
       if (err) {
         console.error(`[MQTT] Subscription failed for ${topicPattern}:`, err.message);
@@ -85,6 +107,23 @@ class MqttService {
         console.log(`[MQTT] Subscribed to topic: ${topicPattern}`);
       }
     });
+    return true;
+  }
+
+  disconnect() {
+    if (this.client) {
+      try { this.client.end(true); } catch (_) {}
+      this.client = null;
+    }
+  }
+
+  _shouldAlert(key) {
+    const now = Date.now();
+    const cd = config.thresholds.alertCooldownMs || 30000;
+    const last = this._lastAlertAt.get(key) || 0;
+    if (now - last < cd) return false;
+    this._lastAlertAt.set(key, now);
+    return true;
   }
 
   handleMessage(topic, messageBuffer) {
@@ -101,6 +140,10 @@ class MqttService {
       const parsed = this.parsePayload(topic, rawString);
       if (parsed && parsed.deviceId) {
         const updatedDevice = store.updateDevice(parsed.deviceId, parsed);
+        // Persist to InfluxDB (non-blocking)
+        if (influxService && influxService.isEnabled()) {
+          try { influxService.writeTelemetry(parsed.deviceId, parsed, topic); } catch (e) { console.warn('[Influx writeTelemetry]', e.message); }
+        }
 
         // Check for threshold alerts
         this.checkThresholds(parsed.deviceId, parsed.metrics, parsed.error);
@@ -169,7 +212,24 @@ class MqttService {
       }
     }
 
-    const timestamp = json.timestart || json.timestamp || new Date().toISOString();
+    // Use ingest time (server WIB) for history X – device time kept as field for debug
+    const rawTs = json.timestart || json.timestamp || json.time || json.ts;
+    let deviceTimeIso = null;
+    if (rawTs != null) {
+      if (typeof rawTs === 'number' || (/^\d{10,13}$/.test(String(rawTs).trim()))) {
+        const n = Number(String(rawTs).trim());
+        const ms = n < 1e12 ? n * 1000 : n;
+        deviceTimeIso = new Date(ms).toISOString();
+      } else {
+        let s = String(rawTs).trim();
+        if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(s) && !s.includes('T')) s = s.replace(' ', 'T');
+        if (!/[Z+-]\d{2}:\d{2}$/.test(s) && !s.endsWith('Z')) s = s + '+07:00';
+        const d = new Date(s);
+        deviceTimeIso = isNaN(d.getTime()) ? null : d.toISOString();
+      }
+    }
+    const ingestIso = new Date().toISOString();
+    const timestamp = ingestIso; // History X = ingest (server) time – device time stored as field
     const code = json.code || (json.spectrum ? '01-streaming' : 'standby');
     const version = json.version || 'V2.5-brilian';
     const error = json.error || '00000';
@@ -239,7 +299,8 @@ class MqttService {
     return {
       deviceId,
       deviceType: type,
-      timestamp,
+      timestamp, // ingest time (WIB via server) – used for Influx `time` and history X
+      deviceTime: deviceTimeIso, // original MQTT time (WIB) kept as field for debug
       code,
       version,
       error,
@@ -280,42 +341,90 @@ class MqttService {
 
   checkThresholds(deviceId, metrics, errorCode) {
     if (!metrics) return;
+    const t = config.thresholds;
 
-    // Voltage alerts
-    const volt = metrics.vin || metrics.vbat;
-    if (volt !== undefined && volt <= 2.2) {
-      const alert = store.addAlert({
-        level: 'warning',
-        deviceId,
-        metric: 'vin',
-        value: `${volt.toFixed(2)} V`,
-        message: `Low input voltage on ${deviceId} (${volt.toFixed(2)} V)`
-      });
-      if (this.io) this.io.emit('alert:new', alert);
+    // Voltage alerts – use configured thresholds with cooldown
+    const volt = metrics.vin ?? metrics.vbat;
+    if (volt !== undefined) {
+      if (volt <= t.vbatCritical) {
+        if (this._shouldAlert(`${deviceId}:vbatCritical`)) {
+          const alert = store.addAlert({
+            level: 'critical',
+            deviceId,
+            metric: 'vbat',
+            value: `${volt.toFixed(2)} V`,
+            message: `Critical low voltage on ${deviceId} (${volt.toFixed(2)} V ≤ ${t.vbatCritical} V)`
+          });
+          if (this.io) this.io.emit('alert:new', alert);
+        }
+      } else if (volt <= t.vbatLow) {
+        if (this._shouldAlert(`${deviceId}:vbatLow`)) {
+          const alert = store.addAlert({
+            level: 'warning',
+            deviceId,
+            metric: 'vbat',
+            value: `${volt.toFixed(2)} V`,
+            message: `Low input voltage on ${deviceId} (${volt.toFixed(2)} V ≤ ${t.vbatLow} V)`
+          });
+          if (this.io) this.io.emit('alert:new', alert);
+        }
+      }
     }
 
-    // Seismic vibration / PGA alert (> 15 gal)
-    if (metrics.pga !== undefined && metrics.pga >= 15.0) {
-      const alert = store.addAlert({
-        level: 'critical',
-        deviceId,
-        metric: 'pga',
-        value: `${metrics.pga.toFixed(2)} gal`,
-        message: `High seismic tremor detected on ${deviceId}: PGA ${metrics.pga.toFixed(2)} gal`
-      });
-      if (this.io) this.io.emit('alert:new', alert);
+    // Temperature high
+    const tsys = metrics.tsys;
+    if (tsys !== undefined) {
+      if (tsys >= t.tsysCritical) {
+        if (this._shouldAlert(`${deviceId}:tsysCritical`)) {
+          const alert = store.addAlert({
+            level: 'critical',
+            deviceId,
+            metric: 'tsys',
+            value: `${tsys.toFixed(1)} °C`,
+            message: `Critical high temperature on ${deviceId} (${tsys.toFixed(1)} °C ≥ ${t.tsysCritical} °C)`
+          });
+          if (this.io) this.io.emit('alert:new', alert);
+        }
+      } else if (tsys >= t.tsysHigh) {
+        if (this._shouldAlert(`${deviceId}:tsysHigh`)) {
+          const alert = store.addAlert({
+            level: 'warning',
+            deviceId,
+            metric: 'tsys',
+            value: `${tsys.toFixed(1)} °C`,
+            message: `Elevated temperature on ${deviceId} (${tsys.toFixed(1)} °C ≥ ${t.tsysHigh} °C)`
+          });
+          if (this.io) this.io.emit('alert:new', alert);
+        }
+      }
     }
 
-    // Error code alert
+    // Seismic vibration / PGA alert
+    if (metrics.pga !== undefined && metrics.pga >= t.pgaCritical) {
+      if (this._shouldAlert(`${deviceId}:pga`)) {
+        const alert = store.addAlert({
+          level: 'critical',
+          deviceId,
+          metric: 'pga',
+          value: `${metrics.pga.toFixed(2)} gal`,
+          message: `High seismic tremor detected on ${deviceId}: PGA ${metrics.pga.toFixed(2)} gal ≥ ${t.pgaCritical} gal`
+        });
+        if (this.io) this.io.emit('alert:new', alert);
+      }
+    }
+
+    // Error code alert – cooldown per code
     if (errorCode && errorCode !== '00000' && errorCode !== '0' && errorCode !== 'ok') {
-      const alert = store.addAlert({
-        level: 'warning',
-        deviceId,
-        metric: 'error',
-        value: errorCode,
-        message: `Device reported error code: ${errorCode}`
-      });
-      if (this.io) this.io.emit('alert:new', alert);
+      if (this._shouldAlert(`${deviceId}:error:${errorCode}`)) {
+        const alert = store.addAlert({
+          level: 'warning',
+          deviceId,
+          metric: 'error',
+          value: errorCode,
+          message: `Device reported error code: ${errorCode}`
+        });
+        if (this.io) this.io.emit('alert:new', alert);
+      }
     }
   }
 

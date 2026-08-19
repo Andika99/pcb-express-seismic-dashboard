@@ -6,10 +6,11 @@ import { MetricCards } from './components/MetricCards';
 import { TelemetryCharts } from './components/TelemetryCharts';
 import { SeismicWaveform } from './components/SeismicWaveform';
 import { RawMqttFeed } from './components/RawMqttFeed';
-import { StationMap } from './components/StationMap';
 import { AlertPanel } from './components/AlertPanel';
 import { ExportModal } from './components/ExportModal';
 import { StationComparison } from './components/StationComparison';
+import { StationHealthTable } from './components/StationHealthTable';
+import { History } from './components/History';
 
 // Helper: always mounted, hidden via CSS when not active
 // This preserves all useRef buffers and animation loops across tab switches
@@ -32,17 +33,16 @@ function DashboardContent() {
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8">
         {/* Device & Station Switcher — always visible */}
         <DeviceSelector onExportClick={() => setIsExportOpen(true)} />
+        {/* Global metrics – deduped (facility: single source) */}
+        <MetricCards />
+        <StationHealthTable />
 
         {/* All tab panels are always mounted; only the active one is visible */}
 
         <TabPanel id="overview" activeTab={activeTab}>
-          <MetricCards />
           <SeismicWaveform />
           <TelemetryCharts />
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <StationMap />
-            <RawMqttFeed />
-          </div>
+          <RawMqttFeed />
         </TabPanel>
 
         <TabPanel id="compare" activeTab={activeTab}>
@@ -51,17 +51,14 @@ function DashboardContent() {
 
         <TabPanel id="seismic" activeTab={activeTab}>
           <SeismicWaveform />
-          <MetricCards />
         </TabPanel>
 
         <TabPanel id="charts" activeTab={activeTab}>
           <TelemetryCharts />
-          <MetricCards />
         </TabPanel>
 
-        <TabPanel id="map" activeTab={activeTab}>
-          <StationMap />
-          <MetricCards />
+        <TabPanel id="history" activeTab={activeTab}>
+          <History />
         </TabPanel>
 
         <TabPanel id="mqtt" activeTab={activeTab}>
@@ -70,7 +67,6 @@ function DashboardContent() {
 
         <TabPanel id="alerts" activeTab={activeTab}>
           <AlertPanel />
-          <MetricCards />
         </TabPanel>
       </main>
 

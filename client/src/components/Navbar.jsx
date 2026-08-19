@@ -3,12 +3,13 @@ import { useTelemetry } from '../context/TelemetryContext';
 import {
   Activity, Radio, Wifi, WifiOff, Volume2, VolumeX,
   RefreshCw, Layers, ShieldAlert, Cpu, GitCompare,
-  Router, BatteryMedium, Thermometer
+  Router, BatteryMedium, Thermometer, Menu, X, MoreHorizontal, History, Clock
 } from 'lucide-react';
 
 export const Navbar = ({ activeTab, setActiveTab }) => {
   const { mqttStatus, brokerInfo, devices, alerts, soundEnabled, setSoundEnabled, reconnectMqtt } = useTelemetry();
   const [time, setTime] = useState(new Date().toLocaleTimeString());
+  const [moreOpen, setMoreOpen] = useState(false);
 
   useEffect(() => {
     const timer = setInterval(() => setTime(new Date().toLocaleTimeString()), 1000);
@@ -80,14 +81,14 @@ export const Navbar = ({ activeTab, setActiveTab }) => {
           </div>
         </div>
 
-        {/* Navigation Tabs */}
-        <nav className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800 overflow-x-auto max-w-full">
+        {/* Navigation Tabs – desktop */}
+        <nav className="hidden md:flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800 overflow-x-auto max-w-full" aria-label="Main navigation">
           {[
             { id: 'overview', label: 'Telemetry Overview', icon: Cpu },
             { id: 'compare', label: 'G1 vs G2 Compare', icon: GitCompare },
             { id: 'seismic', label: 'Seismogram Stream', icon: Activity },
             { id: 'charts', label: 'Trends & Charts', icon: Layers },
-            { id: 'map', label: 'Station Map', icon: Radio },
+            { id: 'history', label: 'History', icon: History },
             { id: 'mqtt', label: 'Raw MQTT Feed', icon: Wifi },
             { id: 'alerts', label: `Alerts ${alerts.length > 0 ? `(${alerts.length})` : ''}`, icon: ShieldAlert, badge: criticalAlertsCount },
           ].map((tab) => {
@@ -97,6 +98,8 @@ export const Navbar = ({ activeTab, setActiveTab }) => {
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
+                aria-current={isActive ? 'page' : undefined}
+                aria-label={tab.label}
                 className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap relative ${
                   isActive
                     ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 shadow-sm shadow-cyan-500/10'
@@ -106,12 +109,39 @@ export const Navbar = ({ activeTab, setActiveTab }) => {
                 <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-cyan-400' : 'text-slate-400'}`} />
                 <span>{tab.label}</span>
                 {tab.badge > 0 && (
-                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping-slow"></span>
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping-slow" aria-hidden="true"></span>
                 )}
               </button>
             );
           })}
         </nav>
+        {/* Mobile – collapsible */}
+        <div className="md:hidden relative">
+          <button onClick={() => setMoreOpen(v=>!v)} aria-expanded={moreOpen} aria-label="Open navigation menu" className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-slate-300">
+            <Menu className="w-4 h-4" /> Menu
+          </button>
+          {moreOpen && (
+            <div className="absolute right-0 mt-2 w-56 bg-slate-900 border border-slate-800 rounded-xl shadow-xl p-1 z-50">
+              {[
+                { id: 'overview', label: 'Telemetry Overview', icon: Cpu },
+                { id: 'compare', label: 'G1 vs G2 Compare', icon: GitCompare },
+                { id: 'seismic', label: 'Seismogram Stream', icon: Activity },
+                { id: 'charts', label: 'Trends & Charts', icon: Layers },
+                { id: 'history', label: 'History', icon: History },
+                { id: 'mqtt', label: 'Raw MQTT Feed', icon: Wifi },
+                { id: 'alerts', label: `Alerts ${alerts.length > 0 ? `(${alerts.length})` : ''}`, icon: ShieldAlert },
+              ].map(tab => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button key={tab.id} onClick={() => { setActiveTab(tab.id); setMoreOpen(false); }} aria-current={isActive?'page':undefined} className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-left ${isActive ? 'bg-cyan-500/15 text-cyan-300' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}`}>
+                    <Icon className="w-4 h-4" /> {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         {/* Right controls */}
         <div className="hidden lg:flex items-center gap-3">
@@ -146,6 +176,7 @@ export const Navbar = ({ activeTab, setActiveTab }) => {
           <button
             onClick={reconnectMqtt}
             title="Reconnect to MQTT Broker"
+            aria-label="Reconnect to MQTT Broker"
             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-cyan-400 border border-slate-700 transition"
           >
             <RefreshCw className="w-4 h-4" />
@@ -155,6 +186,8 @@ export const Navbar = ({ activeTab, setActiveTab }) => {
           <button
             onClick={() => setSoundEnabled(!soundEnabled)}
             title={soundEnabled ? 'Disable Alarm Audio' : 'Enable Alarm Audio'}
+            aria-pressed={soundEnabled}
+            aria-label={soundEnabled ? 'Disable alarm audio' : 'Enable alarm audio'}
             className={`p-1.5 rounded-lg border transition flex items-center gap-1.5 text-xs ${
               soundEnabled
                 ? 'bg-amber-500/20 border-amber-500/40 text-amber-400'

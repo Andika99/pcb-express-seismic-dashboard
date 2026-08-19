@@ -19,12 +19,74 @@ export const TelemetryProvider = ({ children }) => {
     connectedClients: 1,
     uptimeSeconds: 0
   });
-  const [soundEnabled, setSoundEnabled] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(() => {
+    try { return localStorage.getItem('soundEnabled') === 'true'; } catch { return false; }
+  });
   const [isPaused, setIsPaused] = useState(false);
 
   // Store histories and spectrums per device: { [deviceId]: Array<TelemetryPoint> }
   const [deviceHistories, setDeviceHistories] = useState({});
   const [spectrumsByDevice, setSpectrumsByDevice] = useState({});
+
+  // Unified time windows – persisted + URL-synced (facility: single source)
+  const readInitialWindow = (key, def) => {
+    try {
+      const url = new URL(window.location.href);
+      const qp = url.searchParams.get(key);
+      if (qp) return qp;
+      const ls = localStorage.getItem(key);
+      if (ls) return ls;
+    } catch {}
+    return def;
+  };
+  const [chartWindow, setChartWindow] = useState(() => readInitialWindow('chartWindow', '5m'));
+  const [seismoWindow, setSeismoWindow] = useState(() => readInitialWindow('seismoWindow', '1m'));
+
+  // Persist + URL sync
+  useEffect(() => { try { localStorage.setItem('chartWindow', chartWindow); const u=new URL(window.location.href); u.searchParams.set('chartWindow', chartWindow); window.history.replaceState({},'',u); } catch {} }, [chartWindow]);
+  useEffect(() => { try { localStorage.setItem('seismoWindow', seismoWindow); const u=new URL(window.location.href); u.searchParams.set('seismoWindow', seismoWindow); window.history.replaceState({},'',u); } catch {} }, [seismoWindow]);
+  useEffect(() => { try { localStorage.setItem('soundEnabled', String(soundEnabled)); } catch {} }, [soundEnabled]);
+
+  // Waveform prefs persisted
+  const [seismoGain, setSeismoGain] = useState(() => { try { return localStorage.getItem('seismoGain') || 'auto'; } catch { return 'auto'; } });
+  const [seismoUnit, setSeismoUnit] = useState(() => { try { return localStorage.getItem('seismoUnit') || 'gal'; } catch { return 'gal'; } });
+  useEffect(() => { try { localStorage.setItem('seismoGain', String(seismoGain)); } catch {} }, [seismoGain]);
+  useEffect(() => { try { localStorage.setItem('seismoUnit', seismoUnit); } catch {} }, [seismoUnit]);
+
+  // Thresholds mirrored from backend (facility: single source)
+  const [thresholds, setThresholds] = useState({ vbatLow: 3.3, vbatCritical: 3.0, tsysHigh: 45, tsysCritical: 60, hsysHigh: 85, pgaCritical: 15 });
+  const fetchThresholds = async () => {
+    try {
+      const r = await fetch('/api/config/thresholds');
+      if (r.ok) setThresholds(await r.json());
+    } catch {}
+  };
+  useEffect(() => { fetchThresholds(); }, []);
+  const updateThresholds = async (patch) => {
+    try {
+      const r = await fetch('/api/config/thresholds', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+      if (r.ok) { const j = await r.json(); setThresholds(j.thresholds || j); return j; }
+    } catch (e) { console.error(e); }
+  };
+
+  // Alerts helpers
+  const [alertFilter, setAlertFilter] = useState('all'); // all | critical | warning
+  const [ackedIds, setAckedIds] = useState(() => { try { return new Set(JSON.parse(localStorage.getItem('ackedIds')||'[]')); } catch { return new Set(); } });
+  const ackAlert = (id) => { setAckedIds(prev => { const n=new Set(prev); n.add(id); try{localStorage.setItem('ackedIds', JSON.stringify([...n]));}catch{} return n; }); };
+  const isAcked = (id) => ackedIds.has(id);
+  // Browser notification on critical
+  useEffect(() => {
+    if (!('Notification' in window)) return;
+    if (Notification.permission === 'default') { try{ Notification.requestPermission(); } catch{} }
+  }, []);
+  const notifyCritical = (alert) => {
+    try {
+      if (alert.level !== 'critical') return;
+      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      if (document.visibilityState === 'visible') return;
+      new Notification(`Critical: ${alert.deviceId}`, { body: alert.message });
+    } catch {}
+  };
 
   const socketRef = useRef(null);
   const audioCtxRef = useRef(null);
@@ -159,6 +221,7 @@ export const TelemetryProvider = ({ children }) => {
     socket.on('alert:new', (alert) => {
       setAlerts((prev) => [alert, ...prev.slice(0, 49)]);
       playAlertSound(alert.level);
+      notifyCritical(alert);
     });
 
     return () => {
@@ -186,13 +249,15 @@ export const TelemetryProvider = ({ children }) => {
   // Derived state for the currently active device
   const selectedDevice = devices.find((d) => d.id === selectedDeviceId) || null;
   const deviceHistory = deviceHistories[selectedDeviceId] || [];
+  const hasLiveSpectrum = Boolean(spectrumsByDevice[selectedDeviceId]);
   const latestSpectrum = spectrumsByDevice[selectedDeviceId] || {
     deviceId: selectedDeviceId,
     spectrum: [],
-    pga: selectedDeviceId === 'G1' ? 0.18 : 0.15,
-    rms: selectedDeviceId === 'G1' ? 1.45 : 1.38,
-    baseline: selectedDeviceId === 'G1' ? 514.2 : 511.8,
-    timestamp: new Date().toISOString()
+    pga: null,
+    rms: null,
+    baseline: null,
+    timestamp: null,
+    _noData: true
   };
 
   const subscribeTopic = async (topic) => {
@@ -218,6 +283,7 @@ export const TelemetryProvider = ({ children }) => {
 
   const clearAlerts = () => setAlerts([]);
   const clearRawMessages = () => setRawMessages([]);
+  const dismissAlert = (id) => setAlerts(prev => prev.filter(a => a.id !== id));
 
   return (
     <TelemetryContext.Provider
@@ -239,6 +305,23 @@ export const TelemetryProvider = ({ children }) => {
         setSoundEnabled,
         isPaused,
         setIsPaused,
+        chartWindow,
+        setChartWindow,
+        seismoWindow,
+        setSeismoWindow,
+        seismoGain,
+        setSeismoGain,
+        seismoUnit,
+        setSeismoUnit,
+        thresholds,
+        fetchThresholds,
+        updateThresholds,
+        alertFilter,
+        setAlertFilter,
+        ackedIds,
+        ackAlert,
+        isAcked,
+        dismissAlert,
         clearAlerts,
         clearRawMessages,
         subscribeTopic,

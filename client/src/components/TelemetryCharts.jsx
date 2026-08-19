@@ -12,7 +12,8 @@ import {
   Filler
 } from 'chart.js';
 import { Line } from 'react-chartjs-2';
-import { Activity, Thermometer, Zap, Layers, RefreshCw, Maximize2, Clock } from 'lucide-react';
+import zoomPlugin from 'chartjs-plugin-zoom';
+import { Activity, Thermometer, Zap, Layers, RefreshCw, Maximize2, Clock, ZoomIn, RotateCcw } from 'lucide-react';
 
 ChartJS.register(
   CategoryScale,
@@ -22,14 +23,16 @@ ChartJS.register(
   Title,
   Tooltip,
   Legend,
-  Filler
+  Filler,
+  zoomPlugin
 );
 
 export const TelemetryCharts = () => {
-  const { deviceHistory, selectedDeviceId } = useTelemetry();
+  const { deviceHistory, selectedDeviceId, chartWindow: timeWindow, setChartWindow: setTimeWindow } = useTelemetry();
   const [chartType, setChartType] = useState('voltage'); // 'voltage', 'temperature', 'environment'
-  const [timeWindow, setTimeWindow] = useState('5m'); // '1m', '5m', '10m', 'all'
-  const [autoScale, setAutoScale] = useState(true);
+  const [autoScale, setAutoScale] = useState(() => {
+    try { return localStorage.getItem('chartAutoScale') !== 'false'; } catch { return true; }
+  });
 
   // Determine point limit based on time window
   const getPointLimit = () => {
@@ -44,26 +47,8 @@ export const TelemetryCharts = () => {
 
   const limit = getPointLimit();
 
-  // Filter or generate realistic baseline points
-  const rawHistory = deviceHistory.length > 0 ? deviceHistory : [];
-  const baseCount = Math.min(limit, rawHistory.length > 0 ? rawHistory.length : (timeWindow === '1m' ? 60 : 180));
-
-  const historyData = rawHistory.length > 0
-    ? rawHistory.slice(-limit)
-    : Array.from({ length: baseCount }, (_, i) => {
-        const d = new Date(Date.now() - (baseCount - i) * 1000);
-        const isG1 = selectedDeviceId === 'G1';
-        return {
-          timestamp: d.toISOString(),
-          vin: isG1 ? 5.185 + Math.sin(i * 0.15) * 0.035 : 2.382 + Math.sin(i * 0.15) * 0.035,
-          vbat: isG1 ? 3.820 + Math.sin(i * 0.15) * 0.040 : 2.185 + Math.sin(i * 0.15) * 0.040,
-          vsys: isG1 ? 5.200 : 4.715 + Math.cos(i * 0.15) * 0.020,
-          tsys: 29.5 + Math.sin(i * 0.08) * 0.4,
-          tbat: 25.0 + Math.cos(i * 0.06) * 0.3,
-          hsys: 57.2 + Math.sin(i * 0.1) * 0.8,
-          wl: 4095
-        };
-      });
+  const hasData = deviceHistory.length > 0;
+  const historyData = hasData ? deviceHistory.slice(-limit) : [];
 
   const labels = historyData.map((pt) => {
     const date = new Date(pt.timestamp);
@@ -84,6 +69,12 @@ export const TelemetryCharts = () => {
         return 'Value';
     }
   };
+
+  // persist autoScale
+  React.useEffect(() => { try { localStorage.setItem('chartAutoScale', String(autoScale)); } catch {} }, [autoScale]);
+
+  const chartRef = React.useRef(null);
+  const handleResetZoom = () => { try { chartRef.current?.resetZoom(); } catch {} };
 
   const getDynamicScaleOptions = () => {
     return {
@@ -169,6 +160,10 @@ export const TelemetryCharts = () => {
               return ` ${label}: ${Number(val).toFixed(1)} %RH`;
             }
           }
+        },
+        zoom: {
+          pan: { enabled: true, mode: 'x', modifierKey: null },
+          zoom: { wheel: { enabled: true }, pinch: { enabled: true }, mode: 'x', scaleMode: 'x' }
         }
       }
     };
@@ -179,25 +174,27 @@ export const TelemetryCharts = () => {
     datasets: [
       {
         label: 'Vin / Operating Voltage (V)',
-        data: historyData.map((d) => d.vin ?? (d.vbat ?? (selectedDeviceId === 'G1' ? 5.2 : 2.4))),
+        data: historyData.map((d) => d.vin ?? d.vbat ?? null),
         borderColor: '#00f2fe',
         backgroundColor: 'rgba(0, 242, 254, 0.12)',
         fill: true,
         tension: 0.2,
         borderWidth: 1.8,
         pointRadius: historyData.length > 150 ? 0 : 2,
-        pointHoverRadius: 5
+        pointHoverRadius: 5,
+        spanGaps: false
       },
       {
         label: 'Vsys / Bus Voltage (V)',
-        data: historyData.map((d) => d.vsys ?? (selectedDeviceId === 'G1' ? 5.2 : 2.4)),
+        data: historyData.map((d) => d.vsys ?? null),
         borderColor: '#818cf8',
         backgroundColor: 'rgba(129, 140, 248, 0.05)',
         fill: false,
         tension: 0.2,
         borderWidth: 1.5,
         pointRadius: historyData.length > 150 ? 0 : 1.5,
-        pointHoverRadius: 4
+        pointHoverRadius: 4,
+        spanGaps: false
       }
     ]
   };
@@ -207,23 +204,25 @@ export const TelemetryCharts = () => {
     datasets: [
       {
         label: 'Tsys (System Core Temp, °C)',
-        data: historyData.map((d) => d.tsys ?? 29.5),
+        data: historyData.map((d) => d.tsys ?? null),
         borderColor: '#10b981',
         backgroundColor: 'rgba(16, 185, 129, 0.12)',
         fill: true,
         tension: 0.2,
         borderWidth: 1.8,
-        pointRadius: historyData.length > 150 ? 0 : 2
+        pointRadius: historyData.length > 150 ? 0 : 2,
+        spanGaps: false
       },
       {
         label: 'Tbat (Battery Probe Temp, °C)',
-        data: historyData.map((d) => d.tbat ?? 25.0),
+        data: historyData.map((d) => d.tbat ?? null),
         borderColor: '#a855f7',
         backgroundColor: 'rgba(168, 85, 247, 0.05)',
         fill: false,
         tension: 0.2,
         borderWidth: 1.5,
-        pointRadius: historyData.length > 150 ? 0 : 1.5
+        pointRadius: historyData.length > 150 ? 0 : 1.5,
+        spanGaps: false
       }
     ]
   };
@@ -233,13 +232,14 @@ export const TelemetryCharts = () => {
     datasets: [
       {
         label: 'Hsys (Relative Humidity, %RH)',
-        data: historyData.map((d) => d.hsys ?? 57.5),
+        data: historyData.map((d) => d.hsys ?? null),
         borderColor: '#38bdf8',
         backgroundColor: 'rgba(56, 189, 248, 0.12)',
         fill: true,
         tension: 0.2,
         borderWidth: 1.8,
-        pointRadius: historyData.length > 150 ? 0 : 2
+        pointRadius: historyData.length > 150 ? 0 : 2,
+        spanGaps: false
       }
     ]
   };
@@ -287,6 +287,8 @@ export const TelemetryCharts = () => {
           <button
             onClick={() => setAutoScale(!autoScale)}
             title={autoScale ? 'Auto Scale Enabled (Fit Min/Max)' : 'Fixed Zero Baseline'}
+            aria-pressed={autoScale}
+            aria-label="Toggle auto scale"
             className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-mono font-bold border transition ${
               autoScale
                 ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
@@ -295,6 +297,15 @@ export const TelemetryCharts = () => {
           >
             <Maximize2 className="w-3.5 h-3.5" />
             Auto-Scale: {autoScale ? 'ON' : 'OFF'}
+          </button>
+          <button
+            onClick={handleResetZoom}
+            title="Reset zoom (wheel to zoom, drag to pan)"
+            aria-label="Reset chart zoom"
+            className="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-mono font-bold border bg-slate-800 text-slate-400 border-slate-700 hover:text-cyan-300 transition"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset Zoom
           </button>
 
           {/* Metric Selector */}
@@ -329,10 +340,21 @@ export const TelemetryCharts = () => {
 
       {/* Chart Canvas Container */}
       <div className="h-72 w-full pt-1 pb-1">
-        {chartType === 'voltage' && <Line options={getDynamicScaleOptions()} data={voltageChartData} />}
-        {chartType === 'temperature' && <Line options={getDynamicScaleOptions()} data={tempChartData} />}
-        {chartType === 'environment' && <Line options={getDynamicScaleOptions()} data={envChartData} />}
+        {!hasData ? (
+          <div className="h-full flex flex-col items-center justify-center text-center gap-2 text-slate-500">
+            <Activity className="w-8 h-8 text-slate-600" />
+            <p className="text-xs font-mono">No telemetry yet for <span className="text-cyan-300 font-bold">{selectedDeviceId}</span></p>
+            <p className="text-[11px] text-slate-600">Waiting for MQTT packets… history will appear here (max {limit} points)</p>
+          </div>
+        ) : (
+          <>
+            {chartType === 'voltage' && <Line ref={chartRef} options={getDynamicScaleOptions()} data={voltageChartData} />}
+            {chartType === 'temperature' && <Line ref={chartRef} options={getDynamicScaleOptions()} data={tempChartData} />}
+            {chartType === 'environment' && <Line ref={chartRef} options={getDynamicScaleOptions()} data={envChartData} />}
+          </>
+        )}
       </div>
+      <p className="text-[10px] font-mono text-slate-500 mt-1 flex items-center gap-1"><ZoomIn className="w-3 h-3" /> Wheel to zoom X, drag to pan, double-click or Reset to restore</p>
     </div>
   );
 };

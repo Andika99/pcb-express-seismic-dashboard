@@ -8,10 +8,14 @@
     "dev": "nodemon index.js"
   },
   "dependencies": {
+    "@influxdata/influxdb-client": "^1.35.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^7.1.0",
     "mqtt": "^5.5.3",
+    "pcb-express-seismic-dashboard": "file:..",
     "socket.io": "^4.7.5"
   },
   "devDependencies": {

@@ -6,6 +6,7 @@
 const MAX_HISTORY_PER_DEVICE = 2000;
 const MAX_RAW_MESSAGES = 500;
 const MAX_ALERTS = 100;
+const OFFLINE_THRESHOLD_MS = 30000; // mark offline after 30s without packet
 
 class DeviceStore {
   constructor() {
@@ -88,9 +89,16 @@ class DeviceStore {
       'G2': { lat: -7.2575, lng: 112.7521, name: 'Seismic Station G2 (Surabaya)' },
       '2N5V0UADWG': { lat: -6.2088, lng: 106.8456, name: 'LoRa Gate 2N5V0UADWG (Jakarta)' }
     };
-    return defaults[deviceId] || {
-      lat: -6.2 + (Math.random() - 0.5) * 4,
-      lng: 106.8 + (Math.random() - 0.5) * 6,
+    if (defaults[deviceId]) return defaults[deviceId];
+    // Deterministic pseudo-random so pin is stable across restarts
+    let hash = 0;
+    for (let i = 0; i < deviceId.length; i++) hash = ((hash << 5) - hash) + deviceId.charCodeAt(i);
+    hash = Math.abs(hash);
+    const latJitter = ((hash % 1000) / 1000 - 0.5) * 4;
+    const lngJitter = (((hash >> 10) % 1000) / 1000 - 0.5) * 6;
+    return {
+      lat: -6.2 + latJitter,
+      lng: 106.8 + lngJitter,
       name: `Station ${deviceId}`
     };
   }
@@ -99,12 +107,18 @@ class DeviceStore {
     this.stats.totalMessagesReceived++;
     this.stats.lastPacketTime = new Date().toISOString();
 
+    // Truncate very large payloads to avoid memory/DOM blow-up (keep first 8KB)
+    const MAX_PAYLOAD_STORE = 8192;
+    const storedPayload = typeof payload === 'string' && payload.length > MAX_PAYLOAD_STORE
+      ? payload.slice(0, MAX_PAYLOAD_STORE) + `…[${payload.length - MAX_PAYLOAD_STORE} bytes truncated]`
+      : payload;
+
     const rawItem = {
       id: Date.now().toString() + '_' + Math.random().toString(36).substring(2, 6),
       timestamp: new Date().toISOString(),
       topic,
-      payload,
-      size: size || payload.length
+      payload: storedPayload,
+      size: size || (typeof payload === 'string' ? Buffer.byteLength(payload) : payload.length)
     };
 
     this.rawMessages.unshift(rawItem);
@@ -134,12 +148,22 @@ class DeviceStore {
     return alertItem;
   }
 
+  _isOnline(device) {
+    if (!device.lastSeen) return false;
+    return (Date.now() - new Date(device.lastSeen).getTime()) < OFFLINE_THRESHOLD_MS;
+  }
+
   getAllDevices() {
-    return Array.from(this.devices.values());
+    return Array.from(this.devices.values()).map(d => ({
+      ...d,
+      online: this._isOnline(d)
+    }));
   }
 
   getDevice(deviceId) {
-    return this.devices.get(deviceId) || null;
+    const d = this.devices.get(deviceId);
+    if (!d) return null;
+    return { ...d, online: this._isOnline(d) };
   }
 
   getDeviceHistory(deviceId, limit = 100) {

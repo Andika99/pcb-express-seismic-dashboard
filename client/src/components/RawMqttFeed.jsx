@@ -8,12 +8,18 @@ export const RawMqttFeed = () => {
   const [newTopic, setNewTopic] = useState('');
   const [copiedId, setCopiedId] = useState(null);
   const [subStatus, setSubStatus] = useState('');
+  const [page, setPage] = useState(0);
+  const PAGE_SIZE = 30;
 
   const filteredMessages = rawMessages.filter((msg) => {
     if (!filter) return true;
     const f = filter.toLowerCase();
     return msg.topic.toLowerCase().includes(f) || msg.payload.toLowerCase().includes(f);
   });
+  // reset page when filter changes
+  React.useEffect(() => { setPage(0); }, [filter]);
+  const totalPages = Math.max(1, Math.ceil(filteredMessages.length / PAGE_SIZE));
+  const pageMessages = filteredMessages.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
 
   const handleCopy = (id, text) => {
     navigator.clipboard.writeText(text);
@@ -53,6 +59,7 @@ export const RawMqttFeed = () => {
               placeholder="Subscribe topic (e.g. seismic/#, #)"
               value={newTopic}
               onChange={(e) => setNewTopic(e.target.value)}
+              aria-label="MQTT topic to subscribe"
               className="w-full bg-slate-900 border border-slate-700 text-xs text-slate-200 pl-8 pr-3 py-1.5 rounded-xl focus:border-cyan-500 focus:outline-none font-mono"
             />
           </div>
@@ -81,6 +88,7 @@ export const RawMqttFeed = () => {
             placeholder="Filter by topic, device ID, payload..."
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
+            aria-label="Filter MQTT packets"
             className="w-full bg-slate-950 border border-slate-800 text-xs text-slate-200 pl-9 pr-3 py-1.5 rounded-lg focus:border-cyan-500 focus:outline-none"
           />
         </div>
@@ -108,14 +116,14 @@ export const RawMqttFeed = () => {
         </div>
       </div>
 
-      {/* Terminal log messages */}
-      <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+      {/* Terminal log messages – windowed to PAGE_SIZE for perf */}
+      <div className="space-y-2 max-h-96 overflow-y-auto pr-1" role="log" aria-live="polite" aria-label="MQTT packet log">
         {filteredMessages.length === 0 ? (
           <div className="text-center py-12 text-slate-500 text-xs font-mono">
             No MQTT packets matching filter or waiting for incoming broker messages...
           </div>
         ) : (
-          filteredMessages.map((msg) => (
+          pageMessages.map((msg) => (
             <div
               key={msg.id}
               className="bg-slate-950/80 rounded-xl p-3 border border-slate-800/80 hover:border-cyan-500/30 transition group"
@@ -160,6 +168,15 @@ export const RawMqttFeed = () => {
           ))
         )}
       </div>
+      {filteredMessages.length > PAGE_SIZE && (
+        <div className="flex items-center justify-between mt-3 text-xs font-mono">
+          <span className="text-slate-500">Page {page + 1} / {totalPages} • {filteredMessages.length} filtered</span>
+          <div className="flex gap-2">
+            <button onClick={() => setPage(p => Math.max(0, p - 1))} disabled={page === 0} className="px-2 py-1 rounded bg-slate-800 border border-slate-700 disabled:opacity-40" aria-label="Previous page">Prev</button>
+            <button onClick={() => setPage(p => Math.min(totalPages - 1, p + 1))} disabled={page >= totalPages - 1} className="px-2 py-1 rounded bg-slate-800 border border-slate-700 disabled:opacity-40" aria-label="Next page">Next</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

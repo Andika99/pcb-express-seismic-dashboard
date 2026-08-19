@@ -7,36 +7,19 @@ export const DeviceSelector = ({ onExportClick }) => {
 
   // Only seismic stations — gateway is shown in the Navbar status badge instead
   const seismicPresets = [
-    {
-      id: 'G1',
-      name: 'Seismic Station G1',
-      type: 'seismic-station',
-      code: '01-active',
-      version: 'V2.5-brilian',
-      error: '00000',
-      lastSeen: new Date().toISOString(),
-      latestData: { vin: 5.2, pga: 0.18, rms: 1.45, baseline: 514.2, tsys: 29.5, hsys: 58.0 }
-    },
-    {
-      id: 'G2',
-      name: 'Seismic Station G2',
-      type: 'seismic-station',
-      code: '01-active',
-      version: 'V2.5-brilian',
-      error: '00000',
-      lastSeen: new Date().toISOString(),
-      latestData: { vin: 2.4, pga: 0.15, rms: 1.38, baseline: 511.8, tsys: 30.1, hsys: 57.2 }
-    }
+    { id: 'G1', name: 'Seismic Station G1', type: 'seismic-station' },
+    { id: 'G2', name: 'Seismic Station G2', type: 'seismic-station' }
   ];
 
   // Merge live MQTT data into presets; only keep seismic-type devices
+  // If no live data yet, station shows as NO DATA rather than fake values
   const stationsMap = new Map();
-  seismicPresets.forEach(d => stationsMap.set(d.id, d));
+  seismicPresets.forEach(d => stationsMap.set(d.id, { ...d, online: false, hasData: false }));
   devices
     .filter(d => d.type === 'seismic-station' || d.id === 'G1' || d.id === 'G2')
     .forEach(d => {
       const existing = stationsMap.get(d.id) || {};
-      stationsMap.set(d.id, { ...existing, ...d });
+      stationsMap.set(d.id, { ...existing, ...d, hasData: true });
     });
 
   const stations = Array.from(stationsMap.values());
@@ -63,6 +46,8 @@ export const DeviceSelector = ({ onExportClick }) => {
               const isSelected = selectedDeviceId === dev.id;
               const isStandby = dev.code?.includes('standby');
               const hasError = dev.error && dev.error !== '00000';
+              const hasData = dev.hasData;
+              const isOnline = dev.online !== false && hasData;
 
               return (
                 <button
@@ -75,14 +60,16 @@ export const DeviceSelector = ({ onExportClick }) => {
                   }`}
                 >
                   <span className={`w-2 h-2 rounded-full ${
+                    !hasData ? 'bg-slate-600' :
                     hasError ? 'bg-rose-500 animate-ping' :
-                    isStandby ? 'bg-blue-400' : 'bg-emerald-400 animate-pulse'
+                    isStandby ? 'bg-blue-400' : isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
                   }`} />
                   <span className="font-mono text-sm">{dev.id}</span>
                   <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
+                    !hasData ? 'bg-slate-800 text-slate-500' :
                     isStandby ? 'bg-slate-800 text-slate-400' : 'bg-emerald-950 text-emerald-300'
                   }`}>
-                    {dev.code || 'STANDBY'}
+                    {!hasData ? 'NO DATA' : (dev.code || 'STANDBY')}
                   </span>
                 </button>
               );
